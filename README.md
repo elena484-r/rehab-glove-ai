@@ -188,4 +188,203 @@ An empty test buffer is replaced by zeros.
 | mobilité | 18 (8) | 22 (7) | 14 (7) | 12 (5) | 20 (8) |
 | contrôle | 55 (10) | 42 (15) | 50 (12) | 78 (10) | 30 (10) |
 | coordination | 45 (12) | 38 (10) | 40 (10) | 18 (8) | 80 (8) |
-| récupération | 83
+| récupération | 83 (7) | 76 (8) | 79 (8) | 10 (5) | 14 (6) |
+
+**Classifier:** `StandardScaler` + `KNeighborsClassifier` (k = 5, Euclidean), 5-fold cross-validation accuracy printed at training (100.0 % ± 0.0 % on this synthetic dataset; the scaler is fitted on the whole dataset before cross-validation). The k = 5 majority vote itself is not used at inference: the 20 nearest neighbours are combined with inverse-distance weighting to produce a percentage per profile; the highest is the dominant profile (its percentage is logged as confidence). Because the data are simulated, the cross-validation accuracy measures separability of the synthetic classes, not clinical performance. `modele_knn.json` is a serialized copy (scaler parameters + standardized training data) written by `couche1_knn.py`; the server does not load it and retrains at start-up.
+
+### Exercise library (`exercises.py`)
+
+10 exercises × 5 difficulty levels. Each level defines target repetitions, hold duration, speed label, success threshold and the OLED instruction. Per-exercise reward weights (amplitude, force, speed, tremor, asymmetry), each set summing to 1:
+
+| ID | Exercise | Main metric | Reps L1→L5 | Weights |
+|---|---|---|---|---|
+| E1 | Ouverture/Fermeture | amplitude | 10, 15, 20, 30, 40 | .5 .1 .2 .1 .1 |
+| E2 | Flexion par doigt | asymmetry | 5, 10, 15, 20, 25 | .2 .1 .1 .2 .4 |
+| E3 | Flexion controlee | tremor | 5, 8, 10, 12, 15 | .3 .1 .1 .4 .1 |
+| E4 | Opposition Pouce-Index | force | 8, 12, 15, 20, 25 | .2 .4 .1 .2 .1 |
+| E5 | Sequence pouce-doigts | asymmetry | 5, 8, 10, 15, 20 | .1 .1 .2 .2 .4 |
+| E6 | Sequence digitale | asymmetry | 5, 8, 12, 15, 20 | .2 .1 .2 .1 .4 |
+| E7 | Pression progressive | force | 8, 10, 12, 15, 20 | .2 .5 .1 .1 .1 |
+| E8 | Maintien isometrique | tremor | 5, 6, 8, 10, 12 | .1 .3 0 .5 .1 |
+| E9 | Cible angulaire | tremor | 5, 6, 8, 10, 12 | .3 .1 .1 .4 .1 |
+| E10 | Tache fonctionnelle | force | 5, 8, 10, 12, 15 | .2 .3 .1 .2 .2 |
+
+**What is used at runtime.** The server/firmware use the target repetitions and the OLED instruction of the current level, the exercise name (appended to the adaptation message when switching exercise; it is not or only partly visible on the OLED, see [Coach / messages](#coach--messages)) and the reward weights (reward is computed and logged). Success thresholds and main metrics are used by the offline simulator only. Hold durations (`duree_s`), speed labels, exercise descriptions, `profils_cibles` and the per-exercise `MAX_SERIES` attribute are currently informational and not used by any code (the series cap is the module constant `MAX_SERIES = 5` in `couche2_rl_env.py`).
+
+### Layer 2 — Adaptive difficulty policy (rule-based)
+
+A rule-based adaptive policy decides, after each completed series, how to change the difficulty. It is not a learned policy: there is no Q-table, value function or training. The decision depends only on the binary outcome of the series (target repetitions reached or not), the recent history and counters.
+
+**State per patient** (saved in `progress_patient.json` after each assessment, each new session and each series): profile, exercise list and index, difficulty level [1–5], session number, last 3 series results, series count on the current exercise, consecutive successes at level 5, fatigue index [0–1] (+0.04 per series, reset on exercise change and at each new session).
+
+**Actions** (evaluated in this order after each series):
+
+| Action | Effect | Condition |
+|---|---|---|
+| A3 — Next exercise | Exercise index + 1, level reset to 1, counters and fatigue reset (end of session if it was the last exercise) | 3 consecutive successes at level 5, or 5 series done on the current exercise |
+| A1 — Increase | Level + 1 (max 5), history reset | Last 3 series all successful |
+| A2 — Decrease | Level − 1 (min 1), history reset | Last 2 series failed, or fatigue > 0.7 with a failed series |
+| A0 — Maintain | Level unchanged | Otherwise |
+
+With the current constants, three of these conditions cannot be reached in practice (see limitations): the "3 successes at level 5" condition, the "fatigue > 0.7" condition, and consequently levels 4 and 5 (the highest reachable level is 3).
+
+**Reward shaping** (computed and logged, not used for decisions):
+
+```
+R = w_amp·amplitude + w_force·force + w_speed·speed
+    + w_tremor·(1 − tremor) + w_asym·(1 − asymmetry)
+    − 0.2·[series failed] − 0.15·[fatigue > 0.7]
+```
+
+with the exercise-specific weights above and metrics in [0, 1] computed by the server from the series buffer (same definitions as layer 1, on a single continuous buffer, scaled to [0, 1] and clipped; the tremor term is the variance of the whole series).
+
+**Safety Envelope:** difficulty always clamped to [1, 5]; a maximum of 5 series per exercise before automatic progression (prevents spending a whole session on one exercise).
+
+### Session management
+
+| Session | Behaviour |
+|---|---|
+| 1 | Mandatory k-NN assessment (4 tests) |
+| 2–4, 6–9, … | No assessment; patient state kept by the server (reloaded from `progress_patient.json` after a server restart); restarts from the first exercise of the profile; the difficulty carried over is the one the patient had on the last exercise of the previous session; series counters, history and fatigue reset |
+| 5, 10, 15, … (multiples of 5) | New k-NN assessment; a new patient state is created (level reset to 1) |
+
+**Behaviour to be aware of:**
+
+- The server decides that a new session starts when the glove calls `GET /status` after the previous session has ended. If the glove is switched off mid-session, the next `GET /status` resumes the current exercise with the saved state (no new session, no re-assessment).
+- The "session ended" flag is cleared as soon as `GET /status` answers. If the assessment of session 5, 10, … is interrupted before `POST /evaluation` is received, the next `GET /status` resumes the saved state of the previous session (same session number, last exercise) without assessment; the next series then ends that previous session again and adds a second history entry for it. For session 1 (no saved state) the assessment is simply requested again.
+- The per-session amplitude list used for the prediction is held in server memory and is lost if the server restarts mid-session.
+
+### Session structure
+
+A session runs through the 4 exercises of the profile. Each series is one attempt at the target repetitions of the current level (5–40 depending on exercise and level). Because the mastery rule (3 successes at level 5) cannot trigger, every exercise is left after exactly 5 series: a complete session is always 20 series. Adaptation takes place between series, not within one.
+
+### Layer 3 — Progress prediction (linear regression)
+
+At the end of each session, the mean over its series of the series amplitude (mean over the 5 fingers of each finger's maximum angle, in degrees; 0 if no series buffer was received) is appended to `historique_patient.json`. The message returned at the end of the session is built as follows:
+
+- before session 4, or with fewer than 2 history points, a generic message "Progression en cours : quelques seances de plus sont necessaires pour une estimation chiffree." is returned (no numerical estimate);
+- if the history spans less than 0.5 day, only the last mean amplitude is reported, with a recommendation to continue sessions daily;
+- otherwise a linear regression of amplitude versus time (days) is fitted on the whole history and evaluated 14 days after the last point; the prediction is clamped to 0–90° and the difference with the last measured amplitude is limited to ±20°;
+- the resulting message is French: positive trend (≥ +1°), trend to monitor (≤ −1°), or stable amplitude (|Δ| < 1°). The positive message advises confirming the estimate with a physiotherapist, the "to monitor" message advises talking to one, and the "stable" message recommends regularity.
+
+The message is shown on the prediction screen, which displays only 3 lines of 21 characters: every prediction message is longer and is cut after about 60 characters, so each message is only partly visible and the physiotherapist recommendation is never displayed on the glove (the full text is only in the HTTP response).
+
+### Coach / messages
+
+After each series the server returns `message_rl` (the adaptation decision, e.g. "Maintien niveau 2") and `coach` ("Serie N: " + the same decision), displayed on the adaptation screen (2 lines) and the coach screen (3 lines). After an exercise change the series counter has already been reset, so the coach message reads "Serie 0: Plafond 5 series. Exercice suivant. -> …", and the name of the new exercise is not shown on the adaptation screen; on the coach screen at most its first word is visible (e.g. "suivant. -> Pression"). At the end of the session the server returns "Bravo, seance complete !" as coach message, but the coach screen is skipped (see the state machine above). LLM-generated coaching is not implemented in this version of the repository.
+
+## 🌐 Server API (`rpi/pipeline_bridge.py`, port 5000)
+
+| Route | Sent by the glove | Main response fields |
+|---|---|---|
+| `GET /status` | — | `evaluation_requise`, `seance`, `materiel_requis`; if no evaluation: current exercise (`exercice_id`, `consigne_oled`, `repetitions`, `difficulte`, `profil`, `exercice_position`, `exercice_total`) |
+| `POST /evaluation` | `test1_angles`, `test2_angles`, `test3_angles`, `test3_pression`, `test4_angles` | `profil`, `profil_fr`, current exercise fields |
+| `POST /data` | `serie_angles`, `serie_pression`, `succes`, `echec_manuel` (also `angles`, `pressure_pct` snapshots, ignored by the server) | during a session: `fin_seance` (false), `coach`, `message_rl`, current exercise fields. At end of session: `fin_seance` (true), `coach`, `message_rl`, `prediction` only (no exercise fields) |
+
+`exercice_id` is returned for logging but not used by the firmware. `POST /data` returns HTTP 400 if the server has no patient state (no evaluation performed since start-up and no saved `progress_patient.json`). The server is single-patient / single-glove.
+
+## 🗂️ Repository Structure
+
+```
+rehab-glove-ai/
+├── esp32/
+│   └── gant_esp32_v2.ino          # Firmware: EMA, state machine, rep counting, HTTP
+├── ia/
+│   ├── couche1_knn.py             # Feature extractor + k-NN classifier
+│   ├── couche2_rl_env.py          # Adaptive policy + session manager (historical filename)
+│   ├── exercises.py               # Exercise library (10 exercises × 5 levels)
+│   ├── patient_sim.py             # Patient simulator (offline tests)
+│   └── modele_knn.json            # Serialized k-NN scaler / training data
+├── rpi/
+│   ├── pipeline_bridge.py         # Flask server
+│   ├── couche1_knn.py             # (mirror)
+│   ├── couche2_rl_env.py          # (mirror)
+│   ├── exercises.py               # (mirror)
+│   ├── modele_knn.json            # (mirror)
+│   └── historique_patient_exemple.json   # Example session history (4 sessions, same day)
+├── docs/
+│   ├── schema_kicad.pdf           # KiCad schematic export (rev v1.0, see note in Wiring)
+│   └── link to demo_video_glove   # Text file with the Google Drive link to the demo video
+├── .gitignore
+├── LICENSE
+└── README.md
+```
+
+The Flask server imports the modules located next to it, i.e. the `rpi/` copies; the `ia/` copies are used for offline tests. The mirrored files are maintained by hand and must be kept identical.
+
+Files created at runtime in the working directory of the server: `progress_patient.json`, `historique_patient.json`, `session_state.json`.
+
+## 🚀 Setup & Run
+
+### ESP32
+
+1. Open `esp32/gant_esp32_v2.ino` in Arduino IDE 2.x (ESP32 board package installed).
+2. Install ArduinoJson 7.x, Adafruit SSD1306, Adafruit GFX. The sketch uses ArduinoJson 6-style declarations (`StaticJsonDocument`, `DynamicJsonDocument`, `createNestedArray`, `containsKey`), which ArduinoJson 7 still accepts as deprecated aliases (compile warnings; the fixed capacities are ignored and memory is allocated on the heap). Do not use ArduinoJson 6.x (see limitations).
+3. Set `WIFI_SSID`, `WIFI_PASSWORD` and `SERVER_BASE` (e.g. `http://<RPi-IP>:5000`) in the configuration block (never commit real credentials).
+4. Flash the ESP32.
+
+### Raspberry Pi 5
+
+```bash
+git clone https://github.com/elena484-r/rehab-glove-ai
+cd rehab-glove-ai/rpi
+pip install flask numpy scikit-learn --break-system-packages
+python3 pipeline_bridge.py    # trains the k-NN, then starts Flask on port 5000
+```
+
+The server listens on all interfaces (`0.0.0.0`) in Flask debug mode (interactive debugger enabled, auto-reloader disabled), without authentication or encryption: use it only on a trusted local network.
+
+### Offline tests (no hardware)
+
+```bash
+cd rehab-glove-ai/ia
+python3 couche1_knn.py     # trains the k-NN, prints CV accuracy, writes modele_knn.json, tests 4 cases
+python3 couche2_rl_env.py  # simulates 8 series with the adaptive policy (deficit_mobilite, starting at level 2)
+python3 patient_sim.py     # simulates 3 sessions (one try per exercise at level 2) for deficit_mobilite
+python3 exercises.py       # lists the exercise library per profile
+```
+
+## ⚠️ Known Limitations & Roadmap
+
+| Limitation | Context |
+|---|---|
+| Handmade Velostat sensors, non-linear | Per-finger `flexMin`/`flexMax` constants are hard-coded (`flexMax` = ADC full scale for all fingers); no calibration at start-up. Absolute calibration is not possible with this material. Spectra Symbol flex sensors are the natural next step. |
+| Classifier trained on simulated data | Synthetic Gaussian distributions. Validation on a real cohort (stroke, Parkinson's, post-traumatic…), with a physiotherapist or neurologist, is required before any clinical use. |
+| Tremor is a variance proxy | Sampling at 200–300 ms (≈ 3–5 Hz) gives a Nyquist limit of ≈ 1.7–2.5 Hz, which does not allow spectral tremor analysis (parkinsonian rest tremor is typically 4–6 Hz). |
+| Generic repetition criterion | The ESP32 validates repetitions with the same posture criterion for all exercises; exercise-specific validation (single finger, hold duration, target angle) is not implemented. The hold timer is not reset when the posture is lost (nor between series), and a continuously held posture is counted about once per second. |
+| Reward is logged only | Decisions are rule-based; the reward is not used for learning. |
+| Levels 4–5 are not reachable in practice | Three consecutive successes are needed to go up one level and an exercise is left after 5 series, so within one exercise the difficulty level increases at most once (at series 3 or 4). Every new exercise restarts at level 1, hence only the first exercise of a session (which inherits the previous difficulty, at most 2) can reach level 3, and the "3 successes at level 5" rule never triggers. Lowering the number of successes required, or raising the series cap, is future work. |
+| Fatigue rule inactive | Fatigue grows by 0.04 per series and is reset when the exercise changes (max 5 series), so it never exceeds 0.2: the "fatigue > 0.7" decrease rule and the 0.15 reward penalty are never triggered. |
+| Fixed evaluation buffers | 30 samples (≈ 6 s) per test, whereas the instructions mention a 10 s hold (Test 2) and 20 repetitions (Test 4); later samples are ignored. Series buffers are capped at 200 samples (≈ 60 s). |
+| JSON payload sizes on the ESP32 | The outgoing payloads fit only because ArduinoJson 7 ignores the fixed capacities written in the sketch (`StaticJsonDocument<2048>` for the assessment, `DynamicJsonDocument(24576)` for a series). With ArduinoJson 6 (reproduced with 6.21.5 on a 32-bit build) the assessment payload overflows: with full 30-sample tests only 21 rows of Test 1 plus an empty row are sent and Tests 2–4 are dropped, which makes the server answer HTTP 500; a series longer than 152 samples (≈ 46 s) loses `succes`/`echec_manuel` (the server then counts it as a failure) and, beyond that, part of `serie_pression`. Replacing these declarations with `JsonDocument` (ArduinoJson 7 API) is future work. |
+| OLED text truncation | Text areas hold 2–3 lines of 21 characters. All prediction messages, the exercise-change messages and the end-of-session adaptation message are cut (see [Coach / messages](#coach--messages)). Shorter messages or scrolling are future work. |
+| KiCad schematic not aligned with the firmware | See the note in [Wiring](#wiring); the schematic must be corrected. |
+| No retry on network failure | If an HTTP request fails, the series buffer is cleared anyway and the data of that series are lost. |
+| Single patient, no security | One patient/one glove per server, no authentication, plain HTTP, Flask debug mode enabled. |
+| No LLM coach | Messages are generated by fixed rules. |
+| No pain detection / emergency stop | A between-session pain questionnaire and an emergency stop are future work. |
+| No CE marking | A conformity assessment under the Medical Device Regulation (EU) 2017/745 would be required for medical use. |
+
+## 📚 References
+
+- Langhorne P., Coupar F., Pollock A. (2009). Motor recovery after stroke: a systematic review. Lancet Neurology, 8(8), 741–754.
+- Fugl-Meyer AR et al. (1975). The post-stroke hemiplegic patient. 1. A method for evaluation of physical performance. Scand J Rehabil Med, 7(1), 13–31.
+- Lyle RC (1981). A performance test for assessment of upper limb function in physical rehabilitation treatment and research. Int J Rehabil Res, 4(4), 483–492 (ARAT).
+- Unified Parkinson's Disease Rating Scale (UPDRS) — tremor and bradykinesia items.
+- Hoehn MM & Yahr MD (1967). Parkinsonism: onset, progression and mortality. Neurology, 17(5), 427–442.
+- Hughes RA & Cornblath DR (2005). Guillain-Barré syndrome. Lancet, 366(9497), 1653–1666.
+- Colditz JC (2011). Therapist's management of the stiff hand. In: Skirven TM et al. (eds), Rehabilitation of the Hand and Upper Extremity, 6th ed., Elsevier Mosby, 894–921.
+
+The scales above inspired the assessment design and provide clinical context; they are not implemented as scoring systems.
+
+## 👩‍💻 Author
+
+**Elena Reca** — ESIEA, 3rd-year engineering student, seeking a work-study position (alternance) from September 2027
+Target specialization: Biomedical Engineering · Medical Robotics · Embedded AI
+System design and hardware integration carried out independently; software pipeline developed with the support of AI tools — all code fully reviewed, manually tested on hardware, and mastered by me.
+
+Portfolio project — June–September 2026
+
+**License:** all rights reserved — see `LICENSE`.
+
+*This is a student research prototype. It is not a certified medical device and must not be used for clinical diagnosis or treatment.*
