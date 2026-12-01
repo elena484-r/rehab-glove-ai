@@ -1,22 +1,30 @@
 """
 ============================================================
-LAYER 2 — RULE-BASED ADAPTIVE AGENT
+LAYER 2 — RULE-BASED ADAPTIVE DIFFICULTY POLICY
 ============================================================
-Exact specified rules:
+A fixed set of if/else rules decides, after each series, how to change the
+difficulty. Nothing is learned: there is no Q-table, value function or
+training. The file name, the class name AgentRL and the "RL" labels are kept
+from an earlier design iteration.
 
-Session 1          : K-NN assessment -> profile -> exercises
-Sessions 2-4       : loads progress_patient.json and resumes
-Session 5 (or later): K-NN re-assessment if progress is detected
+Sessions:
+  Session 1                 : k-NN assessment -> profile -> exercises
+  Sessions 5, 10, 15, ...   : new k-NN assessment (unconditional)
+  Other sessions            : patient state kept (progress_patient.json)
 
-Action 3 (move to the next exercise) is triggered if:
-  1. Patient succeeds 3 times in a row at level 5 (complete mastery)
-  2. Maximum reached: MAX_SERIES attempts without reaching level 5
+Actions (evaluated in this order after each series):
+  3 : next exercise, if 3 consecutive successes at level 5
+      or MAX_SERIES series done on the current exercise
+  1 : increase difficulty, if the last 3 series were successful
+  2 : decrease difficulty, if the last 2 series failed,
+      or if fatigue > 0.7 and the series failed
+  0 : maintain difficulty otherwise
 
-Safety Envelope: difficulty clamped to [1-5], never outside bounds.
+Safety Envelope: difficulty always clamped to [1, 5].
 
-Reward Shaping:
+Reward shaping (computed and logged, not used for decisions):
   R = sum(w_i * performance_i) - penalties
-  The weights correspond to the current exercise.
+  The weights are those of the current exercise.
 ============================================================
 """
 
@@ -27,7 +35,7 @@ from exercises import get_exercices_pour_profil, BIBLIOTHEQUE
 
 
 PROGRESS_FILE = "progress_patient.json"
-MAX_SERIES    = 5    # safety limit before automatic progression
+MAX_SERIES    = 5    # maximum number of series per exercise before automatic progression
 SUCCES_NV5    = 3    # number of level 5 successes required to validate the exercise
 
 
@@ -41,9 +49,9 @@ class EtatPatient:
         self.difficulte    = difficulte      # current level [1-5]
         self.seance        = seance
         self.historique    = []              # bool: True=success, False=failure (last 3)
-        self.series_faites = 0              # number of sets completed for the current exercise
-        self.succes_nv5    = 0              # number of successes at level 5
-        self.fatigue       = 0.0
+        self.series_faites = 0               # number of series completed on the current exercise
+        self.succes_nv5    = 0               # consecutive successes at level 5
+        self.fatigue       = 0.0             # [0, 1], +0.04 per series
 
     @property
     def exercice_actuel_id(self):
@@ -75,8 +83,8 @@ class EtatPatient:
 
 class AgentRL:
     """
-    Rule-based adaptive agent for rehabilitation management,
-    inspired by reinforcement learning concepts.
+    Rule-based adaptive difficulty policy (fixed rules, no learning).
+    The class name is historical; this is not a reinforcement learning agent.
 
     Actions:
       0 : Maintain difficulty
@@ -103,7 +111,8 @@ class AgentRL:
     def calculer_reward(self, metriques_obs, succes, exercice):
         """
         R = sum(w_i * perf_i) - penalties
-        Adaptive weights based on the current exercise.
+        Weights of the current exercise; metrics in [0, 1].
+        The reward is logged only and does not influence the action.
         """
         w = exercice.poids_reward
         perf = metriques_obs
@@ -151,7 +160,7 @@ class AgentRL:
         else:
             etat.succes_nv5 = 0
 
-        # Fatigue increases with each set
+        # Fatigue increases with each series
         etat.fatigue = min(1.0, etat.fatigue + 0.04)
 
         # --- ACTION 3 RULE: move to the next exercise ---
@@ -159,7 +168,7 @@ class AgentRL:
         if etat.succes_nv5 >= SUCCES_NV5:
             return 3, f"Maitrise niveau 5 ! Exercice suivant."
 
-        # Case 2: safety limit (MAX_SERIES without reaching level 5)
+        # Case 2: series cap (MAX_SERIES series done on the current exercise)
         if etat.series_faites >= MAX_SERIES:
             return 3, f"Plafond {MAX_SERIES} series. Exercice suivant."
 
@@ -241,14 +250,14 @@ class AgentRL:
 class GestionnaireSession:
     """
     Manages session logic:
-      Session 1   : K-NN assessment required
-      Sessions 2-4: resume from progress_patient.json
-      Session 5+  : K-NN re-assessment
+      Session 1               : k-NN assessment required
+      Sessions 5, 10, 15, ... : new k-NN assessment
+      Other sessions          : patient state kept (progress_patient.json)
     """
 
     @staticmethod
     def doit_reevaluer(numero_seance):
-        """Returns True if a K-NN assessment is required."""
+        """Returns True if a k-NN assessment is required (session 1 and every 5th session)."""
         return numero_seance == 1 or numero_seance % 5 == 0
 
     @staticmethod
@@ -278,7 +287,7 @@ class GestionnaireSession:
 
     @staticmethod
     def initialiser_depuis_profil(resultat_knn):
-        """Creates a new EtatPatient from the K-NN result."""
+        """Creates a new EtatPatient (level 1, next session number) from the k-NN result."""
         profil    = resultat_knn["dominant_profile"]
         exercices = get_exercices_pour_profil(profil)
         ids       = [ex.id for ex in exercices]
