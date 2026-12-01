@@ -1,15 +1,18 @@
-```python
 """
 ============================================================
-EXERCISES.PY — Library of 10 instrumented exercises
+EXERCISES.PY — Library of 10 exercises
 ============================================================
 Each exercise has:
-  - 5 difficulty levels (1=beginner, 5=expert)
-  - Reward weights adapted to its objective
-  - A list of instructions displayed on the OLED
-  - An assignment to the relevant motor profiles
+  - 5 difficulty levels (1 = beginner, 5 = expert), each with a target
+    number of repetitions and an instruction displayed on the OLED
+  - Reward weights adapted to its objective (sum = 1)
 
-Exercise assignment -> profiles:
+Used at runtime: target repetitions, OLED instruction, exercise name and
+reward weights. seuil_succes and metrique_principale are used by the offline
+simulator only; duree_s, vitesse, description, profils_cibles and MAX_SERIES
+are informational. On-device text is in French.
+
+Profile -> exercises (PROFIL_EXERCICES, in order):
   deficit_mobilite    : E1, E2, E3, E7
   deficit_controle    : E3, E8, E9, E4
   deficit_coordination: E2, E4, E5, E6
@@ -27,9 +30,9 @@ from dataclasses import dataclass, field
 class NiveauDifficulte:
     niveau: int               # 1 to 5
     repetitions: int          # target number of repetitions
-    duree_s: int              # holding duration in seconds (if applicable)
-    vitesse: str              # "lente" | "normale" | "rapide"
-    seuil_succes: float       # success threshold for the main metric [0-1]
+    duree_s: int              # hold duration in seconds, if applicable (informational)
+    vitesse: str              # "lente" | "normale" | "rapide" (informational)
+    seuil_succes: float       # success threshold for the main metric [0-1] (offline simulator only)
     consigne_oled: str        # text displayed on the OLED screen
 
 
@@ -41,11 +44,11 @@ class Exercice:
     id: int
     nom: str
     description: str
-    profils_cibles: list      # profiles for which this exercise is prescribed
-    metrique_principale: str  # primary metric being evaluated
+    profils_cibles: list      # profiles using this exercise (informational; see PROFIL_EXERCICES)
+    metrique_principale: str  # main metric (offline simulator only)
     poids_reward: dict        # w_amplitude, w_force, w_vitesse, w_tremblement, w_asymetrie
     niveaux: list             # list of 5 NiveauDifficulte levels
-    MAX_SERIES: int = 5       # safety limit: maximum number of sets before automatic progression
+    MAX_SERIES: int = 5       # informational; the cap actually applied is MAX_SERIES in couche2_rl_env.py
 
 
 # ============================================================
@@ -244,4 +247,3 @@ if __name__ == "__main__":
         for eid in ids:
             ex = BIBLIOTHEQUE[eid]
             print(f"  E{eid}: {ex.nom} | metrique: {ex.metrique_principale}")
-```
