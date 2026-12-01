@@ -1,42 +1,45 @@
 /*
   ============================================================================
-  REHAB GLOVE
+  REHAB GLOVE — ESP32 FIRMWARE
   ============================================================================
-  Parcours utilisateur :
-    SEANCE 1 :
-      Appui long → Accueil → GET /status → evaluation_requise=true
-      → Ecran materiel → 4 tests → Profil → Exercices → Bilan → Prediction
-      → Appui long = retour veille + "A bientot !"
+  Role: sensor acquisition (5 flex sensors + 3 FSR), EMA filtering (layer 0),
+  repetition counting, OLED / LED / buzzer interface, single-button control,
+  and HTTP/JSON exchange with the Raspberry Pi 5 server (rpi/pipeline_bridge.py).
+  Identifiers and on-device text are in French.
 
-    SEANCES 2-4 :
-      Appui long → Accueil → GET /status → evaluation_requise=false
-      → Directement Exercices (reprend ou patient s'etait arrete)
-      → Bilan → Prediction → Appui long = retour veille
+  User flow:
+    Session with assessment (session 1, then sessions 5, 10, 15, ...):
+      Long press -> Welcome -> double press -> GET /status (evaluation_requise = true)
+      -> Equipment screen -> 4 assessment tests -> POST /evaluation -> Profile
+      -> Exercises (one POST /data per series) -> End of session -> Prediction
+      -> Long press = back to sleep
 
-    SEANCE 5 :
-      Appui long → Accueil → GET /status → evaluation_requise=true
-      → Reevaluation K-NN → nouveaux exercices si profil change
+    Other sessions:
+      Long press -> Welcome -> double press -> GET /status (evaluation_requise = false)
+      -> Exercises directly (new session: first exercise of the profile;
+         interrupted session: current exercise)
+      -> End of session -> Prediction -> Long press = back to sleep
 
-  Bouton unique :
-    Appui long  (>1500ms) : allumer / eteindre (retour veille)
-    Appui court (<1500ms) : avancer / confirmer
-    Double appui          : valider / selectionner
+  Single button:
+    Long press   (>= 1500 ms) : wake up / back to sleep
+    Short press  (<  1500 ms) : next / confirm; during an exercise: declare the series failed
+    Double press (second release < 400 ms after the first) : validate / start
 
-  LED :
-    Allumee  : mouvement correct pendant exercice
-    Eteinte  : mouvement incorrect ou hors exercice
-    Clignote : transition / analyse
+  LED:
+    On     : correct posture detected during an exercise
+    Off    : incorrect posture, or outside an exercise
+    Blinks : wake-up, WiFi connected, series success, end of session
 
-  Buzzer :
-    1 bip court  : succes mouvement
-    2 bips       : fin exercice
-    3 bips longs : fin seance
+  Buzzer:
+    1 short beep  : repetition validated (also confirms most screen changes)
+    2 short beeps : series completed successfully
+    3 long beeps  : end of session
 
-  Cablage :
-    MUX : SIG=39 S0=33 S1=32 S2=17 S3=16 EN=GND VCC=3.3V
-    Pression : Pouce=34 Index=35 Majeur=36
-    LED=4  Buzzer=14  Bouton=18
-    OLED I2C : SDA=21 SCL=22
+  Wiring (GPIO numbers):
+    MUX CD74HC4067 : SIG=39 S0=33 S1=32 S2=17 S3=16 EN=GND VCC=3.3V (C0-C4 = flex sensors)
+    FSR            : Thumb=34 Index=35 Middle=36
+    LED=4  Buzzer=14  Button=18 (to GND, internal pull-up)
+    OLED I2C       : SDA=21 SCL=22
   ============================================================================
 */
 
@@ -48,8 +51,9 @@
 #include <Adafruit_SSD1306.h>
 
 // ============================================================================
-// CONFIGURATION RESEAU
+// NETWORK CONFIGURATION
 // ============================================================================
+// Set your own values before flashing; never commit real credentials.
 const char* WIFI_SSID     = "-";
 const char* WIFI_PASSWORD = "-";
 const char* SERVER_BASE   = "http://10.63.232.206:5000";
@@ -77,7 +81,7 @@ const char* SERVER_BASE   = "http://10.63.232.206:5000";
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 
 // ============================================================================
-// CALIBRATION (valeurs reelles mesurees)
+// CALIBRATION (raw ADC values measured on the prototype)
 // ============================================================================
 int flexMin[5] = {699,  0,    2260, 15,   1426};
 int flexMax[5] = {4094, 4094, 4094, 4094, 4094};
@@ -85,20 +89,20 @@ int pressionMin[3] = {0,    0,    0   };
 int pressionMax[3] = {3500, 3500, 3500};
 
 // ============================================================================
-// FILTRE EMA — Couche 0 pipeline IA
+// EMA FILTER — Layer 0 of the processing pipeline
 // ============================================================================
 const float ALPHA = 0.2;
 float flexFiltre[5]      = {0,0,0,0,0};
 float pressionFiltree[3] = {0,0,0};
 
 // ============================================================================
-// MACHINE A ETATS
+// STATE MACHINE
 // ============================================================================
 enum EtatGant {
   ETAT_VEILLE,
   ETAT_ACCUEIL,
-  ETAT_MATERIEL,      // Ecran "prevoyez une balle souple"
-  ETAT_EVALUATION,    // 4 tests K-NN
+  ETAT_MATERIEL,      // "Prepare a soft ball" screen
+  ETAT_EVALUATION,    // 4 assessment tests (k-NN input)
   ETAT_PROFIL,
   ETAT_EXERCICE,
   ETAT_ADAPTATION,
@@ -109,27 +113,27 @@ enum EtatGant {
 EtatGant etatActuel = ETAT_VEILLE;
 
 // ============================================================================
-// DONNEES SESSION
+// SESSION DATA
 // ============================================================================
 String profilMoteur     = "";
 String profilMoteurFR   = "";
-String consigneOled     = "";   // consigne recue du RPi
+String consigneOled     = "";   // instruction received from the RPi
 String messageCoach     = "";
 String messageRL        = "";
 String messagePred      = "";
-String materielRequis   = "";   // message materiel avant evaluation
+String materielRequis   = "";   // equipment message shown before the assessment
 int    difficulteNiv    = 1;
 int    repetitionsCible = 15;
 int    repetitionsOK    = 0;
-int    exercicePosition = 1;   // position 1..N dans le parcours du profil courant (affichage)
-int    exerciceTotal    = 4;   // N = nb d'exercices du profil courant (affichage), maj depuis le serveur
-bool   evaluationRequise = true;  // par defaut true, mis a jour par /status
+int    exercicePosition = 1;   // position 1..N in the current profile's exercise sequence (display)
+int    exerciceTotal    = 4;   // N = number of exercises of the current profile (display), updated by the server
+bool   evaluationRequise = true;  // true by default, updated by GET /status
 bool   finSeanceServeur  = false;
 bool   mouvementBon      = false;
 int    numeroSeance      = 1;
 
 // ============================================================================
-// BUFFERS EVALUATION (4 tests)
+// ASSESSMENT BUFFERS (4 tests, ~200 ms per sample)
 // ============================================================================
 const int BUF_SIZE = 30;
 float bufAngles1[BUF_SIZE][5];
@@ -141,18 +145,18 @@ int   buf1Cnt=0, buf2Cnt=0, buf3Cnt=0, buf4Cnt=0;
 int   etapeEval = 0;
 
 // ============================================================================
-// BUFFER SERIE (exercice en cours, hors evaluation)
-// Necessaire pour calculer vitesse/tremblement/asymetrie reels par serie,
-// exactement comme pour les 4 tests d'evaluation (meme logique, un seul buffer continu).
+// SERIES BUFFER (current exercise, outside the assessment)
+// Lets the server compute the speed, tremor and asymmetry of each series with
+// the same logic as for the 4 assessment tests (on a single continuous buffer).
 // ============================================================================
-const int BUF_SERIE_SIZE = 200;    // ~1min a 300ms/echantillon
+const int BUF_SERIE_SIZE = 200;    // ~1 min at 300 ms per sample
 float bufSerieAngles[BUF_SERIE_SIZE][5];
 float bufSeriePression[BUF_SERIE_SIZE][3];
 int   bufSerieCnt = 0;
 unsigned long dernierEchantSerie = 0;
 
 // ============================================================================
-// GESTION BOUTON UNIQUE
+// SINGLE-BUTTON HANDLING
 // ============================================================================
 unsigned long tempsAppui    = 0;
 unsigned long tempsLacher1  = 0;
@@ -194,7 +198,7 @@ ActionBouton lireBouton() {
 }
 
 // ============================================================================
-// FEEDBACK LED ET BUZZER
+// LED AND BUZZER FEEDBACK
 // ============================================================================
 void bipCourt()    { digitalWrite(PIN_BUZZER,HIGH); delay(80);  digitalWrite(PIN_BUZZER,LOW); }
 void bipDouble()   { bipCourt(); delay(100); bipCourt(); }
@@ -203,12 +207,13 @@ void ledVerte(bool on){ digitalWrite(PIN_LED, on?HIGH:LOW); }
 void clignoterLED(int n){ for(int i=0;i<n;i++){digitalWrite(PIN_LED,HIGH);delay(150);digitalWrite(PIN_LED,LOW);delay(150);} }
 
 // ============================================================================
-// AFFICHAGE OLED — utilitaires
+// OLED DISPLAY — helpers
 // ============================================================================
 void oledEffacer(){ display.clearDisplay(); display.setTextColor(SSD1306_WHITE); display.setTextSize(1); }
 void oledSep(int y){ display.drawFastHLine(0,y,128,SSD1306_WHITE); }
 
-// Affiche un texte long sur plusieurs lignes (21 chars/ligne max)
+// Displays a long text over several lines (word wrap, max 21 characters per line);
+// text beyond nbLignesMax lines is not displayed
 void oledTexteMultiligne(String txt, int yDepart, int nbLignesMax) {
   int start=0, ligne=0;
   while(start < (int)txt.length() && ligne < nbLignesMax) {
@@ -225,7 +230,7 @@ void oledTexteMultiligne(String txt, int yDepart, int nbLignesMax) {
 }
 
 // ============================================================================
-// ECRANS OLED
+// OLED SCREENS
 // ============================================================================
 void afficherVeille() {
   oledEffacer();
@@ -320,7 +325,7 @@ void afficherExercice() {
   display.print("Exercice "); display.print(exercicePosition); display.print(" / "); display.print(exerciceTotal);
   oledSep(10);
   display.setCursor(0,14);
-  // Affiche la consigne recue du RPi (plus de texte en dur)
+  // Instruction received from the RPi (default text if none received)
   if(consigneOled.length() > 0) {
     oledTexteMultiligne(consigneOled, 14, 2);
   } else {
@@ -329,7 +334,7 @@ void afficherExercice() {
   display.setCursor(0,36);
   display.print("Rep: "); display.print(repetitionsOK);
   display.print(" / "); display.println(repetitionsCible);
-  // Barre de progression
+  // Progress bar
   int larg = map(repetitionsOK, 0, repetitionsCible, 0, 100);
   display.drawRect(0,48,100,5,SSD1306_WHITE);
   display.fillRect(0,48,larg,5,SSD1306_WHITE);
@@ -403,7 +408,7 @@ void afficherPrediction() {
 }
 
 // ============================================================================
-// MUX ET FILTRES EMA
+// MULTIPLEXER AND EMA FILTERS
 // ============================================================================
 void muxSelect(uint8_t c) {
   digitalWrite(MUX_S0,(c>>0)&1); digitalWrite(MUX_S1,(c>>1)&1);
@@ -433,7 +438,7 @@ bool detecterMouvementBon() {
 }
 
 // ============================================================================
-// ECHANTILLONNER UN TEST (capture serie temporelle)
+// SAMPLE ONE ASSESSMENT TEST (time-series capture)
 // ============================================================================
 void echantillonnerTest(int testNum) {
   mettreAJourFiltres();
@@ -469,7 +474,7 @@ void connecterWifi() {
 }
 
 // ============================================================================
-// REQUETE GET /status — VERIFIE SI EVALUATION REQUISE
+// GET /status — IS AN ASSESSMENT REQUIRED?
 // ============================================================================
 bool verifierStatutSession() {
   if(WiFi.status()!=WL_CONNECTED) return true;
@@ -485,12 +490,12 @@ bool verifierStatutSession() {
       numeroSeance      = doc["seance"].as<int>();
       materielRequis    = doc["materiel_requis"].as<String>();
       if(!evaluationRequise) {
-        // Charger les donnees de la session existante (reprise seance 2-4)
+        // Load the current exercise (session without assessment, or resumed session)
         consigneOled      = doc["consigne_oled"].as<String>();
         repetitionsCible  = doc["repetitions"].as<int>();
         difficulteNiv     = doc["difficulte"].as<int>();
         profilMoteur      = doc["profil"].as<String>();
-        // Synchronise le numero d'exercice sur la verite serveur (fixe l'affichage X/4 en reprise)
+        // Sync the exercise position with the server (keeps the "X / N" display correct when resuming)
         if(doc.containsKey("exercice_position")) exercicePosition = doc["exercice_position"].as<int>();
         if(doc.containsKey("exercice_total"))    exerciceTotal    = doc["exercice_total"].as<int>();
       }
@@ -501,13 +506,14 @@ bool verifierStatutSession() {
 }
 
 // ============================================================================
-// POST /evaluation — ENVOIE LES 4 TESTS
+// POST /evaluation — SENDS THE 4 ASSESSMENT TESTS
 // ============================================================================
 void envoyerEvaluation() {
   if(WiFi.status()!=WL_CONNECTED) return;
+  // ArduinoJson 7 ignores this capacity; with ArduinoJson 6 it is too small for full tests (see README)
   StaticJsonDocument<2048> doc;
 
-  // Serialiser les 4 buffers de tests
+  // Serialize the 4 test buffers
   JsonArray t1=doc.createNestedArray("test1_angles");
   for(int i=0;i<buf1Cnt;i++){JsonArray r=t1.createNestedArray();for(int j=0;j<5;j++)r.add(bufAngles1[i][j]);}
 
@@ -545,23 +551,24 @@ void envoyerEvaluation() {
 }
 
 // ============================================================================
-// POST /data — DONNEES TEMPS REEL
+// POST /data — END-OF-SERIES DATA
 // ============================================================================
-// succes       : vrai si repetitionsCible atteint pour cette serie
-// echecManuel  : vrai si l'utilisateur a abandonne la serie via appui court
+// succes      : true if repetitionsCible was reached in this series
+// echecManuel : true if the user ended the series with a short press
 void envoyerDonnees(bool succes, bool echecManuel) {
   if(WiFi.status()!=WL_CONNECTED) return;
 
-  // Doc dimensionne pour le buffer serie complet (jusqu'a BUF_SERIE_SIZE echantillons 5+3 floats)
+  // Intended for the full series buffer (up to BUF_SERIE_SIZE samples of 5 + 3 values).
+  // ArduinoJson 7 ignores this capacity; with ArduinoJson 6 it is too small beyond 152 samples (see README)
   DynamicJsonDocument doc(24576);
 
-  // Buffer serie complet -> permet au serveur de calculer amplitude/force/vitesse/tremblement/asymetrie
+  // Full series buffer -> lets the server compute amplitude/force/speed/tremor/asymmetry
   JsonArray sa = doc.createNestedArray("serie_angles");
   for(int i=0;i<bufSerieCnt;i++){JsonArray r=sa.createNestedArray();for(int j=0;j<5;j++)r.add(bufSerieAngles[i][j]);}
   JsonArray sp = doc.createNestedArray("serie_pression");
   for(int i=0;i<bufSerieCnt;i++){JsonArray r=sp.createNestedArray();for(int j=0;j<3;j++)r.add(bufSeriePression[i][j]);}
 
-  // Snapshot final conserve pour compatibilite/debug
+  // Final snapshot, kept for debugging (ignored by the server)
   JsonArray angles=doc.createNestedArray("angles");
   JsonArray pct=doc.createNestedArray("pressure_pct");
   for(int i=0;i<5;i++) angles.add(flexEnAngle(i));
@@ -571,7 +578,7 @@ void envoyerDonnees(bool succes, bool echecManuel) {
   doc["echec_manuel"] = echecManuel;
 
   String json; serializeJson(doc,json);
-  bufSerieCnt = 0;  // buffer consomme, pret pour la prochaine serie
+  bufSerieCnt = 0;  // buffer consumed, ready for the next series
 
   HTTPClient http;
   http.begin(String(SERVER_BASE)+"/data");
@@ -588,12 +595,12 @@ void envoyerDonnees(bool succes, bool echecManuel) {
       if(rep.containsKey("difficulte"))   difficulteNiv    = rep["difficulte"].as<int>();
       if(rep.containsKey("fin_seance"))   finSeanceServeur = rep["fin_seance"].as<bool>();
       if(rep.containsKey("prediction"))   messagePred      = rep["prediction"].as<String>();
-      // Verite serveur pour la position affichee X / N (evite le desync avec l'increment local)
+      // The server is the reference for the displayed position X / N
       if(rep.containsKey("exercice_position")) exercicePosition = rep["exercice_position"].as<int>();
       if(rep.containsKey("exercice_total"))    exerciceTotal    = rep["exercice_total"].as<int>();
     }
   } else {
-    // Echec HTTP : le buffer est deja vide, la serie suivante en debutera un nouveau propre
+    // HTTP failure: the buffer was already cleared, so this series' data are lost (no retry)
   }
   http.end();
 }
@@ -636,7 +643,7 @@ void loop() {
   mettreAJourFiltres();
   ActionBouton action = lireBouton();
 
-  // LED feedback pendant exercice
+  // LED feedback during an exercise
   if(etatActuel==ETAT_EXERCICE) {
     mouvementBon = detecterMouvementBon();
     ledVerte(mouvementBon);
@@ -657,15 +664,15 @@ void loop() {
     case ETAT_ACCUEIL:
       if(action==DOUBLE_APPUI) {
         afficherChargement();
-        verifierStatutSession();  // GET /status → sait si eval requise
+        verifierStatutSession();  // GET /status -> is an assessment required?
         bipCourt();
         if(evaluationRequise) {
-          // Seance 1 ou seance 5 → afficher materiel avant eval
+          // Session 1 or 5, 10, ... -> equipment screen before the assessment
           etatActuel = ETAT_MATERIEL;
           afficherMateriel();
         } else {
-          // Seances 2-4 → reprendre directement les exercices
-          // exercicePosition/exerciceTotal deja synchronises depuis /status (verifierStatutSession) — ne pas ecraser ici
+          // Other sessions -> go directly to the exercises
+          // exercicePosition/exerciceTotal were already synced by verifierStatutSession(); do not overwrite them here
           repetitionsOK  = 0;
           finSeanceServeur = false;
           etatActuel = ETAT_EXERCICE;
@@ -677,7 +684,7 @@ void loop() {
 
     // ----------------------------------------------------------
     case ETAT_MATERIEL:
-      // Ecran "prevoyez une balle souple" avant evaluation
+      // "Prepare a soft ball" screen before the assessment
       if(action==APPUI_COURT || action==DOUBLE_APPUI) {
         bipCourt();
         etapeEval = 0;
@@ -689,7 +696,7 @@ void loop() {
 
     // ----------------------------------------------------------
     case ETAT_EVALUATION:
-      // Echantillonner en continu le test en cours
+      // Sample the current test continuously (every ~200 ms, up to BUF_SIZE samples)
       if(millis()-dernierEchant > 200) {
         echantillonnerTest(etapeEval+1);
         dernierEchant=millis();
@@ -697,7 +704,7 @@ void loop() {
       if(action==APPUI_COURT) {
         etapeEval++;
         if(etapeEval>=4) {
-          // Tous les tests faits → envoyer au RPi
+          // All tests done -> send them to the RPi
           afficherEvaluation(4); // "Analyse..."
           envoyerEvaluation();
           delay(1500);
@@ -723,13 +730,13 @@ void loop() {
 
     // ----------------------------------------------------------
     case ETAT_EXERCICE:
-      // Affichage toutes les 300ms
+      // Refresh the display every ~300 ms
       if(millis()-dernierAffichage>300) {
         afficherExercice();
         dernierAffichage=millis();
       }
 
-      // Echantillonnage continu de la serie (memes cadence/format que l'evaluation)
+      // Sample the series continuously (every ~300 ms, same format as the assessment)
       if(millis()-dernierEchantSerie>300 && bufSerieCnt<BUF_SERIE_SIZE) {
         for(int i=0;i<5;i++) bufSerieAngles[bufSerieCnt][i]=flexEnAngle(i);
         for(int i=0;i<3;i++) bufSeriePression[bufSerieCnt][i]=pressionEnPct(i);
@@ -737,7 +744,7 @@ void loop() {
         dernierEchantSerie=millis();
       }
 
-      // Mouvement bon → compter repetition
+      // Correct posture -> count a repetition about 1 s after it is first detected
       if(mouvementBon) {
         static bool comptabilise=false;
         static unsigned long tDebut=0;
@@ -757,14 +764,14 @@ void loop() {
         }
       }
 
-      // Appui court = declarer echec / abandon volontaire de la serie
+      // Short press = declare the series failed (voluntary stop)
       if(action==APPUI_COURT) {
         envoyerDonnees(false, true);
         etatActuel=ETAT_ADAPTATION;
         afficherAdaptation();
       }
 
-      // Le RPi decide la fin de seance
+      // The RPi decides when the session ends
       if(finSeanceServeur) {
         bipFinSeance(); clignoterLED(3);
         etatActuel=ETAT_FIN_SEANCE;
@@ -777,8 +784,8 @@ void loop() {
     case ETAT_ADAPTATION:
       if(action==APPUI_COURT) {
         bipCourt();
-        // exercicePosition n'est plus incremente localement : il suit la reponse serveur
-        // (voir envoyerDonnees), pour rester coherent avec le X / N affiche.
+        // exercicePosition is not incremented locally: it follows the server response
+        // (see envoyerDonnees), so that the displayed X / N stays consistent.
         repetitionsOK=0;
         etatActuel=ETAT_COACH;
         afficherCoach();
@@ -812,10 +819,10 @@ void loop() {
 
     // ----------------------------------------------------------
     case ETAT_PREDICTION:
-      // APPUI LONG = eteindre / retour veille
+      // LONG PRESS = back to sleep
       if(action==APPUI_LONG) {
         afficherAuRevoir();
-        // Reset session locale
+        // Reset the local session data
         repetitionsOK=0; exercicePosition=1;
         profilMoteur=""; consigneOled="";
         messageCoach=""; messagePred="";
