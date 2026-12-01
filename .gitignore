@@ -5,7 +5,12 @@ venv/
 gant_env/
 .env
 
-# Logs et donnees de session (peuvent etre volumineux ou personnels)
+# Runtime files written by the server (patient state and session history)
+progress_patient.json
+historique_patient.json
+session_state.json
+
+# Logs and session data (may be large or personal)
 *.jsonl
 donnees_capteurs.jsonl
 
