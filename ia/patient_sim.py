@@ -1,15 +1,15 @@
 """
 ============================================================
-PATIENT_SIM.PY — Patient simulator for RL testing
+PATIENT_SIM.PY — Synthetic patient simulator
 ============================================================
-Simulates a patient's hand with:
-  - Initial stiffness depending on the profile
-  - Variable tremor
-  - Progressive fatigue during the session
+Simulates a hand with:
+  - Initial performance depending on the motor profile
+  - Gaussian noise on every metric
+  - Fatigue increasing with difficulty during a session
   - Slow progress between sessions
 
-Used only to test the RL loop
-without connected physical hardware.
+Used only for offline tests, without the glove.
+It is not a model of any real patient.
 ============================================================
 """
 
@@ -18,9 +18,9 @@ import numpy as np
 
 class PatientSimulator:
     """
-    Simulates the performance of a post-stroke patient.
-    Returns realistic metrics based on the exercise
-    and the patient's internal state.
+    Simulates the performance of a synthetic patient with a given motor profile.
+    Returns metrics in [0, 1] based on the exercise level
+    and the simulated internal state.
     """
 
     PROFILS_PARAMS = {
@@ -72,7 +72,7 @@ class PatientSimulator:
         # Difficulty increases fatigue
         self.fatigue = min(1.0, self.fatigue + 0.05 * niveau)
 
-        # Realistic Gaussian noise
+        # Gaussian noise (sigma = 0.04)
         bruit = lambda: self.rng.normal(0, 0.04)
 
         # Observed performance (penalized by fatigue)
@@ -100,7 +100,7 @@ class PatientSimulator:
         """Resets fatigue and applies progress between sessions."""
         self.fatigue  = 0.0
         self.seance  += 1
-        # Slow but real progress
+        # Slow simulated progress
         self.amplitude   = min(1.0, self.amplitude   + self.progression)
         self.force       = min(1.0, self.force        + self.progression * 0.8)
         self.vitesse     = min(1.0, self.vitesse      + self.progression * 0.7)
