@@ -1,22 +1,25 @@
 """
 ============================================================
-LAYER 1 — K-NN MOTOR IMPAIRMENT DIAGNOSTIC
+LAYER 1 — MOTOR PROFILE CLASSIFICATION (k-NN)
 ============================================================
 Pipeline:
-  4 assessment tests -> 5 metrics -> dominant profile
+  4 assessment tests -> 5 features -> dominant motor profile
 
-Normalized metrics [0-100]:
-  - Amplitude    : Active ROM (maximum flexion)
-  - Strength     : Relative FSR pressure
-  - Speed        : Dynamic angular velocity
-  - Tremor       : Micro-oscillations (temporal variance)
-  - Asymmetry    : Inter-finger desynchronization
+Features, scaled to [0, 100]:
+  - amplitude   : mean over fingers of the maximum flexion angle (Test 1)
+  - vitesse     : speed, largest mean inter-sample angle change (Tests 1 and 3)
+  - force       : mean FSR pressure (Test 3)
+  - tremblement : tremor proxy, mean temporal variance of the angles (Test 2)
+  - asymetrie   : asymmetry, spread of the maximum angle across fingers (Tests 3 and 4)
 
-Profiles:
-  - deficit_mobility
-  - deficit_control
-  - deficit_coordination
-  - recovery
+Profiles (class labels):
+  - deficit_mobilite     (reduced mobility)
+  - deficit_controle     (reduced control)
+  - deficit_coordination (reduced coordination)
+  - recuperation         (satisfactory recovery)
+
+The classifier is trained on a synthetic dataset (see generer_dataset).
+It is not a diagnostic tool and has not been validated on patients.
 ============================================================
 """
 
@@ -35,6 +38,8 @@ PROFILS_FR = {
 }
 FEATURES = ["amplitude", "vitesse", "force", "tremblement", "asymetrie"]
 
+# Copy of the firmware calibration constants (raw ADC values).
+# Reference only: not used for any computation in this module.
 FLEX_MIN = [699, 0, 2260, 15, 1426]
 FLEX_MAX = [4094, 4094, 4094, 4094, 4094]
 PRES_MIN = [0, 0, 0]
@@ -42,7 +47,10 @@ PRES_MAX = [3500, 3500, 3500]
 
 
 class ExtracteurMetriques:
-    """Extracts the 5 metrics from the 4 assessment tests."""
+    """Extracts the 5 features from the 4 assessment tests (angles in degrees, pressures in %).
+
+    An empty test buffer is replaced by zeros.
+    """
 
     def extraire(self, test1_angles, test2_angles, test3_angles,
                  test3_pression, test4_angles):
@@ -52,7 +60,7 @@ class ExtracteurMetriques:
         t4 = np.array(test4_angles) if test4_angles else np.zeros((1, 5))
         p3 = np.array(test3_pression) if test3_pression else np.zeros((1, 3))
 
-       # 1. Amplitude (Test 1 - maximum flexion)
+        # 1. Amplitude (Test 1 - maximum flexion)
         amplitude_max = np.max(t1, axis=0)
         amplitude = float(np.mean(amplitude_max) / 90.0 * 100.0)
 
@@ -64,16 +72,16 @@ class ExtracteurMetriques:
                 vmax = max(vmax, float(np.max(np.mean(delta, axis=1))))
         vitesse = min(100.0, vmax / 45.0 * 100.0)
 
-        # 3. Strength (Test 3 - FSR pressure)
+        # 3. Force (Test 3 - FSR pressure)
         force = float(np.mean(p3) / 100.0 * 100.0) if p3.size > 0 else 0.0
 
-        # 4. Tremor (Test 2 - static hold = variance)
+        # 4. Tremor proxy (Test 2 - static hold, temporal variance, not a spectral analysis)
         if len(t2) > 1:
             tremblement = min(100.0, float(np.mean(np.var(t2, axis=0))) / 50.0 * 100.0)
         else:
             tremblement = 0.0
 
-        # 5. Asymmetry (Tests 3 and 4 - inter-finger difference)
+        # 5. Asymmetry (Tests 3 and 4 - spread of the maximum angle across fingers)
         asym_vals = []
         for arr in [t3, t4]:
             if len(arr) > 0:
@@ -90,7 +98,12 @@ class ExtracteurMetriques:
 
 
 def generer_dataset(n_par_classe=80):
-    """Generates simulated data with realistic distributions for each profile."""
+    """Generates a synthetic training set: Gaussian features per profile, clipped to [0, 100].
+
+    Each entry is (mean, standard deviation) for
+    [amplitude, vitesse, force, tremblement, asymetrie].
+    Fixed seed (42) for reproducibility.
+    """
     rng = np.random.default_rng(42)
     distributions = {
         "deficit_mobilite":
@@ -111,7 +124,7 @@ def generer_dataset(n_par_classe=80):
 
 
 class ClassifieurKNN:
-    """k-NN classifier for motor profile diagnosis."""
+    """k-NN motor profile classifier (StandardScaler + KNeighborsClassifier, Euclidean)."""
 
     def __init__(self, k=5):
         self.k = k
@@ -120,6 +133,11 @@ class ClassifieurKNN:
         self.entraine = False
 
     def entrainer(self, n_par_classe=80):
+        """Trains on the synthetic dataset and prints the 5-fold cross-validation accuracy.
+
+        The scaler is fitted on the whole dataset before cross-validation, and the data
+        are synthetic: the score measures class separability, not clinical performance.
+        """
         X, y = generer_dataset(n_par_classe)
         X_s = self.scaler.fit_transform(X)
         self.knn.fit(X_s, y)
@@ -129,6 +147,11 @@ class ClassifieurKNN:
         return float(scores.mean())
 
     def predire(self, metriques):
+        """Returns the dominant profile and a percentage per profile.
+
+        The k = 5 majority vote is not used here: the 20 nearest neighbors are
+        combined with inverse-distance weighting.
+        """
         if not self.entraine:
             raise RuntimeError("Classifieur non entraine.")
         x = np.array([metriques[f] for f in FEATURES]).reshape(1, -1)
@@ -163,6 +186,10 @@ class ClassifieurKNN:
         }
 
     def sauvegarder(self, chemin="modele_knn.json"):
+        """Writes the scaler parameters and the standardized training data to JSON.
+
+        This file is informational: the server retrains the model at start-up.
+        """
         modele = {
             "k": self.k,
             "features": FEATURES,
