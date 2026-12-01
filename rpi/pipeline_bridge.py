@@ -1,26 +1,29 @@
-```python
 """
 ============================================================
 PIPELINE BRIDGE — REHABILITATION GLOVE
 ============================================================
-Acts as an HTTP/JSON bridge between the ESP32 firmware and the 3 layers:
-  - couche1_knn.py      : K-NN diagnosis (motor profile)
-  - exercises.py         : library of 10 exercises (5 levels each)
-  - couche2_rl_env.py    : adaptive rule-based agent (difficulty, reward shaping)
+Flask server (port 5000) acting as an HTTP/JSON bridge between the ESP32
+firmware and the processing layers:
+  - couche1_knn.py      : layer 1, motor profile classification (k-NN)
+  - couche2_rl_env.py   : layer 2, rule-based adaptive difficulty policy
+                          (reward shaping computed and logged)
+  - exercises.py        : library of 10 exercises (5 levels each)
+  - this file           : layer 3, amplitude trend prediction (linear regression)
 
-Exposed routes (must match EXACTLY what esp32.cpp sends):
-  GET  /status      -> the ESP32 calls this at startup (double press) to
-                        determine whether it should perform a K-NN assessment
-                        or directly resume an ongoing session.
-  POST /evaluation   -> the ESP32 sends the 4 raw assessment tests (test1_angles,
-                        test2_angles, test3_angles, test3_pression,
-                        test4_angles) at the end of the assessment.
-  POST /data          -> the ESP32 sends, at the end of EACH SET (= one
-                        complete attempt to reach repetitions_cible at the
-                        current difficulty level, or a voluntary abandonment):
-                        serie_angles, serie_pression (complete buffer
-                        sampled every 300ms), succes, echec_manuel.
-                        One set = one call to AgentRL.step().
+Routes (must match exactly what esp32/gant_esp32_v2.ino sends):
+  GET  /status      -> called when the user double-presses on the welcome
+                       screen; tells the glove whether a k-NN assessment is
+                       required or which exercise to run.
+  POST /evaluation  -> the 4 raw assessment tests (test1_angles, test2_angles,
+                       test3_angles, test3_pression, test4_angles), sent at
+                       the end of the assessment.
+  POST /data        -> sent at the end of EACH SERIES (= one attempt to reach
+                       the target repetitions at the current level, or a
+                       voluntary stop): serie_angles, serie_pression (buffer
+                       sampled every ~300 ms), succes, echec_manuel.
+                       One series = one call to AgentRL.step().
+
+Single patient, single glove. No authentication: trusted local network only.
 ============================================================
 """
 
@@ -60,11 +63,11 @@ def _ecrire_flag_fin_seance(valeur):
 # ============================================================================
 # GLOBAL SERVER STATE (single-patient, single-glove setup — one connected device)
 # ============================================================================
-knn_model = None          # K-NN classifier trained at startup
+knn_model = None          # k-NN classifier trained at start-up
 etat_courant = None       # EtatPatient | None
 agent_courant = None      # AgentRL | None
 seance_terminee_flag = False   # set to True when AgentRL.step() returns fin_seance
-amplitudes_seance_courante = []  # amplitudes (degrees) from each set in the current session
+amplitudes_seance_courante = []  # amplitudes (degrees) of each series in the current session (memory only)
 
 
 def _charger_etat_sauvegarde():
@@ -98,7 +101,7 @@ def _reponse_exercice_courant(extra=None):
 def _extraire_metriques_serie(serie_angles, serie_pression):
     """
     Computes the 5 normalized metrics [0-1] expected by AgentRL.calculer_reward
-    from the raw buffer of one set (same logic as ExtracteurMetriques,
+    from the raw buffer of one series (same logic as ExtracteurMetriques,
     but applied to a single continuous buffer instead of 4 separate tests,
     and without the *100 factor because couche2_rl_env expects a [0-1] scale).
     """
@@ -167,7 +170,11 @@ def _enregistrer_seance_dans_historique(numero_seance, amplitude_moy_deg):
 
 def _construire_prediction(etat: EtatPatient, historique):
     """
-    Builds the prediction message displayed at the end of a session (ETAT_PREDICTION screen).
+    Builds the layer 3 message shown at the end of a session (ETAT_PREDICTION screen).
+
+    Linear regression of the mean amplitude per session (degrees) versus time (days),
+    evaluated 14 days after the last session. No numerical estimate before session 4,
+    with fewer than 2 sessions, or if the history spans less than 0.5 day.
     """
     if etat.seance < SEANCE_MIN_PREDICTION or len(historique) < 2:
         return "Progression en cours : quelques seances de plus sont necessaires pour une estimation chiffree."
@@ -178,7 +185,7 @@ def _construire_prediction(etat: EtatPatient, historique):
     t0 = dates[0]
     temps_total_jours = (dates[-1] - t0).total_seconds() / 86400.0
 
-    # 1. If tests are performed on the same day (e.g. quick tests), the slope in days is distorted
+    # 1. If all sessions were done within half a day (e.g. quick tests), a slope in days is meaningless
     if temps_total_jours < 0.5:
         return f"Derniere amplitude moyenne : {amplitudes[-1]:.1f} deg. Poursuivez les seances quotidiennement pour activer la prediction."
 
@@ -194,11 +201,11 @@ def _construire_prediction(etat: EtatPatient, historique):
     # Raw prediction
     amplitude_predite_raw = float(modele.predict([[jour_actuel + 14]])[0])
     
-    # 2. Safety: bound the prediction between 0° and 90° (anatomical limits)
+    # 2. Bound the prediction to the 0-90 degree range of the angle scale
     amplitude_predite_14j = max(0.0, min(90.0, amplitude_predite_raw))
     delta = amplitude_predite_14j - amplitude_actuelle
 
-    # 3. Safety: maximum realistic variation (+/- 20° over two weeks)
+    # 3. Plausibility bound: variation limited to +/- 20 degrees over two weeks
     delta = max(-20.0, min(20.0, delta))
 
     if delta >= 1.0:
@@ -235,9 +242,9 @@ def get_status():
                 "materiel_requis": "Balle souple",
             })
 
-        # Sessions 2-4: resume directly without a new assessment.
+        # Sessions 2-4, 6-9, ...: no assessment.
         # Restart from the first exercise in the profile (the previous round is complete);
-        # the achieved difficulty level is preserved, but set counters are reset to zero.
+        # the difficulty level is kept, but the series counters, history and fatigue are reset.
         etat_courant.seance = prochaine_seance
         etat_courant.exercice_idx = 0
         etat_courant.series_faites = 0
@@ -254,7 +261,7 @@ def get_status():
             "materiel_requis": "Balle souple",
         }))
 
-    # Session already in progress (screen refresh; no state change)
+    # Session in progress (e.g. glove restarted mid-session): resume the current exercise, no state change
     return jsonify(_reponse_exercice_courant({
         "evaluation_requise": False,
         "seance": etat_courant.seance,
@@ -263,7 +270,7 @@ def get_status():
 
 
 # ============================================================================
-# POST /evaluation — receives the 4 raw assessment tests and computes the K-NN profile
+# POST /evaluation — receives the 4 raw assessment tests and computes the k-NN profile
 # ============================================================================
 @app.route('/evaluation', methods=['POST'])
 def evaluation():
@@ -294,7 +301,7 @@ def evaluation():
 
 
 # ============================================================================
-# POST /data — receives one complete set (success or voluntary abandonment)
+# POST /data — receives one complete series (success, failure or voluntary stop)
 # ============================================================================
 @app.route('/data', methods=['POST'])
 def receive_data():
@@ -365,4 +372,3 @@ if __name__ == '__main__':
     print("PIPELINE BRIDGE — GANT REEDUCATION (K-NN + RL branches)")
     print("=======================================================")
     app.run(host='0.0.0.0', port=5000, debug=True, use_reloader=False)
-```
