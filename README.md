@@ -1,6 +1,6 @@
 # Connected Rehabilitation Glove — Adaptive Hand Motor Rehabilitation
 
-**Elena Reca** · ESIEA, 3rd-year engineering student (embedded systems track)
+**Elena Reca** · ESIEA, 3rd-year engineering student
 
 Solo personal project · June–September 2026 · Hardware, embedded firmware and AI pipeline
 
@@ -408,7 +408,7 @@ These scales inspired the design of the assessment; they are not implemented as 
 
 ## Author and license
 
-**Elena Reca** — ESIEA, 3rd-year engineering student (embedded systems track), looking for a work-study position (alternance) in medical devices, medical robotics or embedded AI from September 2027.
+**Elena Reca** — ESIEA, 3rd-year engineering student, looking for a work-study position (alternance) in embedded systeme, cybersecurity, or IA from September 2027.
 
 I designed and built the hardware and the overall system on my own. The software was developed with the help of AI coding tools; I reviewed, integrated and tested all of it on the prototype.
 
