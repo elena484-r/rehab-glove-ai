@@ -384,7 +384,6 @@ python3 exercises.py       # lists the exercise library per profile
 | No clinical validation | No test on patients; the classifier is trained on synthetic Gaussian data. Validation on real users with a physiotherapist or neurologist would be required before any clinical use |
 | Handmade Velostat sensors | Non-linear; per-finger `flexMin`/`flexMax` constants are hard-coded and there is no calibration at start-up. Next step: commercial flex sensors (e.g. Spectra Symbol) and a calibration routine |
 | Generic repetition criterion | The same posture criterion is used for all exercises; exercise-specific validation (single finger, hold duration, target angle) is not implemented. The 1 s timer is not reset when the posture is lost, and a posture held continuously is counted about once per second |
-| Fixed assessment buffers | 30 samples (≈ 6 s) per test, whereas the instructions mention a 10 s hold (Test 2) and 20 repetitions (Test 4); later samples are ignored. Series buffers are capped at 200 samples (≈ 60 s) |
 | Network robustness | No retry: if an HTTP request fails, the series buffer is cleared and the data of that series are lost |
 | Single patient, no security | One patient and one glove per server, no authentication, plain HTTP, Flask debug mode enabled |
 | Safety features | No pain questionnaire and no emergency stop (future work) |
